@@ -874,3 +874,196 @@ def test_evaluate_module_resources_with_static_values():
 
     # Should find no violations - versioning resource exists with matching bucket name
     assert len(violations) == 0
+
+
+def test_evaluate_with_count_resource_reference(evaluator):
+    """Companion resources must match when the primary is declared with `count`.
+
+    Terraform plans name resources two ways: `configuration` is pre-expansion
+    (e.g. "aws_s3_bucket.t", no index) and holds the expressions/references,
+    while `resource_changes` is post-expansion (e.g. "aws_s3_bucket.t[0]") and
+    is what the resource index (and therefore `primary`/`candidate` addresses)
+    is built from. A `count`-based primary must still resolve its companions
+    even though one side of the lookup carries the index and the other doesn't.
+    """
+    rule = Rule(
+        id="s3-bucket-requires-security",
+        name="S3 buckets must have versioning and public access block configured",
+        resource_type="aws_s3_bucket",
+        severity="error",
+        requires_resources=[
+            RequiredResource(
+                resource_type="aws_s3_bucket_versioning",
+                relationship="referenced_by_primary",
+                reference_property="bucket",
+                min_count=1,
+                conditions={"versioning_configuration.0.status": "Enabled"},
+            ),
+            RequiredResource(
+                resource_type="aws_s3_bucket_public_access_block",
+                relationship="referenced_by_primary",
+                reference_property="bucket",
+                min_count=1,
+                conditions={"block_public_acls": True, "block_public_policy": True},
+            ),
+        ],
+        message="S3 bucket {{resource_name}} must have required security configurations",
+    )
+
+    # resource_changes-derived resources: post-expansion addresses carry "[0]".
+    resources = [
+        {
+            "address": "aws_s3_bucket.t[0]",
+            "type": "aws_s3_bucket",
+            "name": "t",
+            "actions": ["create"],
+            "values": {"bucket": "berm-experiment-bucket"},
+        },
+        {
+            "address": "aws_s3_bucket_versioning.t[0]",
+            "type": "aws_s3_bucket_versioning",
+            "name": "t",
+            "actions": ["create"],
+            "values": {
+                "bucket": "berm-experiment-bucket",
+                "versioning_configuration": [{"status": "Enabled"}],
+            },
+        },
+        {
+            "address": "aws_s3_bucket_public_access_block.t[0]",
+            "type": "aws_s3_bucket_public_access_block",
+            "name": "t",
+            "actions": ["create"],
+            "values": {
+                "bucket": "berm-experiment-bucket",
+                "block_public_acls": True,
+                "block_public_policy": True,
+            },
+        },
+    ]
+
+    # configuration-derived plan data: pre-expansion addresses, no index.
+    plan_data = {
+        "configuration": {
+            "root_module": {
+                "resources": [
+                    {
+                        "address": "aws_s3_bucket.t",
+                        "expressions": {"bucket": {"constant_value": "berm-experiment-bucket"}},
+                    },
+                    {
+                        "address": "aws_s3_bucket_versioning.t",
+                        "expressions": {
+                            "bucket": {
+                                "references": ["aws_s3_bucket.t[0].id", "aws_s3_bucket.t"]
+                            }
+                        },
+                    },
+                    {
+                        "address": "aws_s3_bucket_public_access_block.t",
+                        "expressions": {
+                            "bucket": {
+                                "references": ["aws_s3_bucket.t[0].id", "aws_s3_bucket.t"]
+                            }
+                        },
+                    },
+                ]
+            }
+        }
+    }
+
+    violations = evaluator.evaluate(rule, resources, plan_data)
+
+    assert violations == [], f"Expected no violations but got: {violations}"
+
+
+def test_evaluate_with_count_multiple_instances_align_by_index(evaluator):
+    """Each count instance's companions must resolve to its own index, not siblings'.
+
+    Two `aws_s3_bucket` instances (count = 2) each have their own versioning
+    resource. Instance [1]'s versioning is missing its "Enabled" status, and
+    that must be caught against instance [1] specifically -- not incorrectly
+    satisfied by borrowing instance [0]'s compliant versioning resource.
+    """
+    rule = Rule(
+        id="s3-requires-versioning",
+        name="S3 buckets must have versioning",
+        resource_type="aws_s3_bucket",
+        severity="error",
+        requires_resources=[
+            RequiredResource(
+                resource_type="aws_s3_bucket_versioning",
+                relationship="referenced_by_primary",
+                reference_property="bucket",
+                min_count=1,
+                conditions={"versioning_configuration.0.status": "Enabled"},
+            ),
+        ],
+        message="S3 bucket {{resource_name}} must have versioning configured",
+    )
+
+    resources = [
+        {
+            "address": "aws_s3_bucket.t[0]",
+            "type": "aws_s3_bucket",
+            "name": "t",
+            "actions": ["create"],
+            "values": {"bucket": "bucket-0"},
+        },
+        {
+            "address": "aws_s3_bucket.t[1]",
+            "type": "aws_s3_bucket",
+            "name": "t",
+            "actions": ["create"],
+            "values": {"bucket": "bucket-1"},
+        },
+        {
+            "address": "aws_s3_bucket_versioning.t[0]",
+            "type": "aws_s3_bucket_versioning",
+            "name": "t",
+            "actions": ["create"],
+            "values": {
+                "bucket": "bucket-0",
+                "versioning_configuration": [{"status": "Enabled"}],
+            },
+        },
+        {
+            "address": "aws_s3_bucket_versioning.t[1]",
+            "type": "aws_s3_bucket_versioning",
+            "name": "t",
+            "actions": ["create"],
+            "values": {
+                "bucket": "bucket-1",
+                "versioning_configuration": [{"status": "Suspended"}],
+            },
+        },
+    ]
+
+    plan_data = {
+        "configuration": {
+            "root_module": {
+                "resources": [
+                    {
+                        "address": "aws_s3_bucket.t",
+                        "expressions": {"bucket": {}},
+                    },
+                    {
+                        "address": "aws_s3_bucket_versioning.t",
+                        "expressions": {
+                            "bucket": {
+                                "references": ["aws_s3_bucket.t.id", "aws_s3_bucket.t"]
+                            }
+                        },
+                    },
+                ]
+            }
+        }
+    }
+
+    violations = evaluator.evaluate(rule, resources, plan_data)
+
+    # Instance [0] is compliant; instance [1] must fail its own condition check,
+    # not be masked by instance [0]'s compliant versioning resource.
+    assert len(violations) == 1
+    assert violations[0].resource_name == "aws_s3_bucket.t[1]"
+    assert "Suspended" in violations[0].message

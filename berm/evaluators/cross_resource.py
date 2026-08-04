@@ -9,6 +9,7 @@ Example use cases:
 - RDS instances must have backup and security group configurations
 """
 
+import re
 from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -19,6 +20,48 @@ from berm.loaders.terraform import (
 )
 from berm.models.rule import RequiredResource, Rule
 from berm.models.violation import Violation
+
+# Matches a trailing count/for_each index on a resource address, e.g. "[0]"
+# or '["key"]'.
+_TRAILING_INDEX_RE = re.compile(r"\[[^\]]*\]$")
+
+
+def _strip_trailing_index(address: str) -> str:
+    """Strip a trailing count/for_each index from a resource address.
+
+    A Terraform plan names resources two different ways: the ``configuration``
+    section (which reference/constant maps are built from) names them
+    pre-expansion, e.g. "aws_s3_bucket_versioning.t" -- while
+    ``resource_changes`` (which the resource index is built from) names them
+    post-expansion, e.g. "aws_s3_bucket_versioning.t[0]" for a resource
+    declared with `count` or `for_each`. Comparing the two directly fails
+    whenever the resource uses `count`/`for_each`, so lookups between them
+    must go through this normalized base address instead.
+
+    Args:
+        address: A resource address, with or without a trailing index.
+
+    Returns:
+        The address with any trailing "[...]" removed.
+    """
+    if not address:
+        return address
+    return _TRAILING_INDEX_RE.sub("", address)
+
+
+def _get_trailing_index(address: str) -> Optional[str]:
+    """Return the trailing count/for_each index of an address, if present.
+
+    Args:
+        address: A resource address, e.g. "aws_s3_bucket.t[0]".
+
+    Returns:
+        The index portion (e.g. "[0]") or None if the address is unindexed.
+    """
+    if not address:
+        return None
+    match = _TRAILING_INDEX_RE.search(address)
+    return match.group(0) if match else None
 
 
 class CrossResourceEvaluator:
@@ -119,11 +162,19 @@ class CrossResourceEvaluator:
         Returns:
             Dictionary containing:
             - by_type: Resources indexed by type
-            - by_address: Resources indexed by address
+            - by_address: Resources indexed by address (post-expansion, as it
+              appears in resource_changes -- may carry a count/for_each index)
+            - by_base_address: Resources indexed by address with any trailing
+              count/for_each index stripped. Since resource_changes addresses
+              carry an index while configuration (reference/constant maps)
+              addresses never do, this is what those lookups must use. A
+              single base address can map to multiple resources when the
+              resource is declared with count/for_each.
         """
         index = {
             "by_type": defaultdict(list),
             "by_address": {},
+            "by_base_address": defaultdict(list),
         }
 
         for resource in resources:
@@ -135,6 +186,9 @@ class CrossResourceEvaluator:
 
             if resource_address:
                 index["by_address"][resource_address] = resource
+                index["by_base_address"][_strip_trailing_index(resource_address)].append(
+                    resource
+                )
 
         return index
 
@@ -300,15 +354,42 @@ class CrossResourceEvaluator:
             List of matching resources
         """
         primary_address = primary.get("address", "")
+        # Reference/constant maps are keyed by the pre-expansion (configuration)
+        # address, which never carries a count/for_each index -- so lookups
+        # against them must use the stripped base address, not the possibly
+        # indexed resource_changes address.
+        primary_base_address = _strip_trailing_index(primary_address)
+        primary_index = _get_trailing_index(primary_address)
         matches = []
 
         # Strategy 1: Use reference map (dynamic references)
-        if primary_address in reference_map:
-            dependent_addresses = reference_map[primary_address]
+        if primary_base_address in reference_map:
+            dependent_addresses = reference_map[primary_base_address]
             for dep_address in dependent_addresses:
-                dep_resource = resource_index["by_address"].get(dep_address)
-                if dep_resource and dep_resource.get("type") == required.resource_type:
-                    matches.append(dep_resource)
+                # dep_address is also a pre-expansion address; resolve it to
+                # every expanded instance (there may be several if the
+                # companion resource itself uses count/for_each).
+                candidates = [
+                    r
+                    for r in resource_index["by_base_address"].get(dep_address, [])
+                    if r.get("type") == required.resource_type
+                ]
+
+                # When both the primary and its companions are expanded with
+                # count/for_each, prefer the companion instance that shares
+                # the primary's index so each instance matches its own
+                # companion rather than every sibling instance.
+                if primary_index is not None and len(candidates) > 1:
+                    aligned = [
+                        c
+                        for c in candidates
+                        if _get_trailing_index(c.get("address", "")) == primary_index
+                    ]
+                    candidates = aligned or candidates
+
+                for dep_resource in candidates:
+                    if dep_resource not in matches:
+                        matches.append(dep_resource)
 
         # Strategy 2: Match by constant values (static hardcoded values)
         if required.reference_property:
@@ -318,10 +399,11 @@ class CrossResourceEvaluator:
             # Check all resources of the required type
             for candidate in resource_index["by_type"].get(required.resource_type, []):
                 candidate_address = candidate.get("address", "")
+                candidate_base_address = _strip_trailing_index(candidate_address)
 
                 # Check if candidate has a constant value that matches primary's identifier
-                if candidate_address in constant_map:
-                    constants = constant_map[candidate_address]
+                if candidate_base_address in constant_map:
+                    constants = constant_map[candidate_base_address]
                     ref_value = constants.get(required.reference_property)
 
                     if ref_value and self._matches_identifier(
@@ -355,15 +437,20 @@ class CrossResourceEvaluator:
             List of matching resources
         """
         primary_address = primary.get("address", "")
+        # reference_map is keyed (and its dependent lists populated) by
+        # pre-expansion (configuration) addresses, which never carry a
+        # count/for_each index -- compare on the stripped base address.
+        primary_base_address = _strip_trailing_index(primary_address)
         matches = []
 
         # Check all resources of the required type to see if primary references them
         for candidate in resource_index["by_type"].get(required.resource_type, []):
             candidate_address = candidate.get("address", "")
+            candidate_base_address = _strip_trailing_index(candidate_address)
 
             # Strategy 1: Check if primary is in the candidate's dependents list
-            if candidate_address in reference_map:
-                if primary_address in reference_map[candidate_address]:
+            if candidate_base_address in reference_map:
+                if primary_base_address in reference_map[candidate_base_address]:
                     matches.append(candidate)
 
         return matches
